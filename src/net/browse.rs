@@ -45,7 +45,10 @@ impl Browse for YTMusicClient {
         Box::pin(async move {
             // The crate keeps its own HTTP client, so this check is the only thing between it and the network.
             crate::net::offline::check()?;
-            Ok(self.send_request(endpoint, body).await?)
+            match tokio::time::timeout(super::ytmusic::INNERTUBE_TIMEOUT, self.send_request(endpoint, body)).await {
+                Ok(response) => Ok(response?),
+                Err(_) => Err(NetError::Timeout),
+            }
         })
     }
 }

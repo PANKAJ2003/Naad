@@ -3182,7 +3182,7 @@ async fn fetch_details(api: &ytmusicapi::YTMusicClient, http: &reqwest::Client, 
     }
     // Brand new playlists take a moment to appear: retry like the Python page.
     let mut last_err = None;
-    for attempt in 0..3 {
+    for attempt in 0..2 {
         match playlists::get_playlist(api, &playlist_id, Some(limit)).await {
             Ok(details) if !details.title.is_empty() => return Ok(Fetched::Details(Box::new(details))),
             // A podcast's own playlist id answers with rows and no header. Its show page has one.
@@ -3194,7 +3194,7 @@ async fn fetch_details(api: &ytmusicapi::YTMusicClient, http: &reqwest::Client, 
                 }
             },
             Ok(details) => {
-                if attempt == 2 {
+                if attempt == 1 {
                     return Ok(Fetched::Details(Box::new(details)));
                 }
             }
@@ -3203,8 +3203,9 @@ async fn fetch_details(api: &ytmusicapi::YTMusicClient, http: &reqwest::Client, 
                 last_err = Some(err);
             }
         }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+        if attempt == 0 {
+            // A short grace for a brand-new playlist, without making the page feel stuck.
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
     }
     Err(last_err.unwrap_or_else(|| NetError::Message(tr!("Failed to fetch playlist after retries"))))

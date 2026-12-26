@@ -134,6 +134,8 @@ pub struct LyricsView {
     display: RefCell<DisplayPrefs>,
     /// Invalidates in-flight fetches when the track changes.
     fetch_gen: Cell<u64>,
+    /// The running fetch, aborted when the track changes so old work does not linger.
+    fetch_handle: RefCell<Option<tokio::task::AbortHandle>>,
     video_id: RefCell<Option<String>>,
     lines: RefCell<Vec<LyricLine>>,
     synced: Cell<bool>,
@@ -389,6 +391,7 @@ impl LyricsView {
             search_list,
             display: RefCell::new(display),
             fetch_gen: Cell::new(0),
+            fetch_handle: RefCell::new(None),
             video_id: RefCell::new(None),
             lines: RefCell::new(Vec::new()),
             synced: Cell::new(false),
@@ -663,6 +666,9 @@ impl LyricsView {
     fn refresh_for_current_track(self: &Rc<Self>) {
         // Wipe everything first so a late position tick cannot index stale lines.
         self.fetch_gen.set(self.fetch_gen.get() + 1);
+        if let Some(handle) = self.fetch_handle.borrow_mut().take() {
+            handle.abort();
+        }
         self.use_offset(0.0);
         self.lines.borrow_mut().clear();
         self.synced.set(false);
@@ -681,17 +687,49 @@ impl LyricsView {
         let lyrics = self.lyrics.clone();
         // Offline, or with offline mode on, only what is saved is shown and no provider is asked.
         let offline = !self.ctx.online.is_online();
+        let enrich_query = query.clone();
         let handle = self.ctx.net.spawn(async move {
             match offline {
                 true => lyrics.cached_lyrics(&query).await,
-                false => lyrics.get_lyrics(&query).await,
+                false => lyrics.get_lyrics_quick(&query).await,
             }
         });
+        // Keep an abort handle so a new track can cancel this search even if the shared flight has no other waiter.
+        self.fetch_handle.replace(Some(handle.abort_handle()));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let result = handle.await.ok().flatten();
             if let Some(view) = weak.upgrade().filter(|v| v.fetch_gen.get() == request) {
+                let enrich = (!offline && view.root.is_mapped())
+                    .then(|| result.as_ref().filter(|r| view.lyrics.could_enrich(r)).cloned())
+                    .flatten();
                 view.apply_fetch_result(result, offline);
+                if let Some(result) = enrich {
+                    view.enrich_in_background(result, enrich_query);
+                }
+            }
+        });
+    }
+
+    /// Fetch a provider's romanization after the quick lyrics are already shown, and
+    /// swap it in only while the listener is still on the same source and near the top.
+    fn enrich_in_background(self: &Rc<Self>, result: LyricsResult, query: TrackQuery) {
+        let request = self.fetch_gen.get();
+        let video_id = query.video_id.clone();
+        let lyrics = self.lyrics.clone();
+        let handle = self.ctx.net.spawn(async move { lyrics.enrich_lyrics(&query, result).await });
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(augmented) = handle.await else { return };
+            let Some(view) = weak.upgrade().filter(|v| v.fetch_gen.get() == request) else { return };
+            let same_track = view.video_id.borrow().as_deref() == Some(video_id.as_str());
+            let same_source = view.source.borrow().as_deref() == Some(augmented.source.as_str());
+            if !same_track || !same_source || view.user_scrolled_at.get().is_some() {
+                return;
+            }
+            if *view.lines.borrow() != augmented.lines {
+                let source = augmented.source.clone();
+                view.show_result(&source, augmented, true);
             }
         });
     }

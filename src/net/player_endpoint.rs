@@ -29,6 +29,14 @@ const CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)
 const LANDING_URL: &str = "https://music.youtube.com/";
 const LANDING_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// The landing page only has to hand over a visitor id.
+const VISITOR_TIMEOUT: Duration = Duration::from_secs(4);
+/// The player JSON usually lands in a few hundred milliseconds.
+const PLAYER_TIMEOUT: Duration = Duration::from_secs(5);
+/// The 2-byte range probe is a sanity check, not playback itself.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the native endpoint may stay silent before yt-dlp starts alongside it.
+const FALLBACK_HEDGE: Duration = Duration::from_millis(2000);
 /// A visitor id keeps working for days. Refetched well before that.
 const VISITOR_TTL: Duration = Duration::from_secs(6 * 3600);
 /// Past the token-less preview every client gets, so a URL that would die mid-song fails here.
@@ -126,6 +134,32 @@ fn visitor_from_landing(html: &str) -> Option<String> {
     PATTERN.captures(html).map(|c| c[1].to_owned())
 }
 
+/// Keep what reqwest hides behind "error sending request": the stage kind and
+/// the cause chain (timeout, DNS, TCP address, TLS).
+fn describe_http_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_decode() {
+        "decode"
+    } else if err.is_body() {
+        "body"
+    } else if err.is_request() {
+        "request"
+    } else {
+        "http"
+    };
+    let mut text = format!("{kind}: {err}");
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 pub struct PlayerEndpointResolver {
     http: reqwest::Client,
     fallback: Arc<dyn StreamResolver>,
@@ -157,8 +191,17 @@ impl PlayerEndpointResolver {
                 return Ok(visitor);
             }
         }
-        let html = self.http.get(LANDING_URL).header("User-Agent", LANDING_USER_AGENT).header("Cookie", "SOCS=CAI").send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
-        let visitor = visitor_from_landing(&html).ok_or("no visitor data on the landing page")?;
+        let response = self
+            .http
+            .get(LANDING_URL)
+            .header("User-Agent", LANDING_USER_AGENT)
+            .header("Cookie", "SOCS=CAI")
+            .timeout(VISITOR_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("visitor: {}", describe_http_error(&e)))?;
+        let html = response.text().await.map_err(|e| format!("visitor body: {}", describe_http_error(&e)))?;
+        let visitor = visitor_from_landing(&html).ok_or("visitor: no visitor data on the landing page")?;
         *self.visitor.lock().unwrap() = Some((visitor.clone(), Instant::now()));
         Ok(visitor)
     }
@@ -173,12 +216,13 @@ impl PlayerEndpointResolver {
             .header("X-YouTube-Client-Version", CLIENT_VERSION)
             .header("X-Goog-Visitor-Id", &visitor)
             .json(&player_body(video_id.as_str(), &visitor))
+            .timeout(PLAYER_TIMEOUT)
             .send()
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("player: {}", describe_http_error(&e)))?
             .json()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("player decode: {}", describe_http_error(&e)))?;
         if let Some(reason) = refusal(&response) {
             // A stale visitor id reads as a bot. The next resolve fetches a new one.
             if reason.contains("bot") {
@@ -196,10 +240,10 @@ impl PlayerEndpointResolver {
             let manifest = response.pointer("/streamingData/hlsManifestUrl").and_then(Value::as_str).ok_or("live stream without an HLS manifest")?;
             // The master lists video variants with the audio as separate renditions.
             // Playing the audio rendition alone keeps the video stream out of the pipeline.
-            let uri = match self.http.get(manifest).send().await.and_then(|r| r.error_for_status()) {
+            let uri = match self.http.get(manifest).timeout(PROBE_TIMEOUT).send().await.and_then(|r| r.error_for_status()) {
                 Ok(resp) => resp.text().await.ok().and_then(|master| audio_rendition(&master)).unwrap_or_else(|| manifest.to_owned()),
                 Err(err) => {
-                    tracing::debug!(%err, "live master manifest not fetched, playing it whole");
+                    tracing::debug!(stage = "live-manifest", err = %describe_http_error(&err), "live master manifest not fetched, playing it whole");
                     manifest.to_owned()
                 }
             };
@@ -238,10 +282,26 @@ impl PlayerEndpointResolver {
     }
 
     /// Two bytes from the middle of the file. A URL that only serves its preview answers 403 here.
+    /// A transport timeout is not a refusal: the stream may still play, and waiting on
+    /// yt-dlp would only add seconds on a network that is already slow.
     async fn probe(&self, format: &Format) -> Result<(), String> {
         let offset = if format.content_length > PROBE_OFFSET + 2 { PROBE_OFFSET } else { 0 };
-        let status = self.http.get(&format.url).header("Range", format!("bytes={offset}-{}", offset + 1)).send().await.map_err(|e| e.to_string())?.status();
-        if status.is_success() { Ok(()) } else { Err(format!("stream probe answered {status}")) }
+        match self
+            .http
+            .get(&format.url)
+            .header("Range", format!("bytes={offset}-{}", offset + 1))
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => Ok(()),
+            Ok(response) => Err(format!("probe: stream probe answered {}", response.status())),
+            Err(err) if err.is_timeout() => {
+                tracing::debug!(itag = format.itag, stage = "probe", err = %describe_http_error(&err), "stream probe timed out, keeping url");
+                Ok(())
+            }
+            Err(err) => Err(format!("probe: {}", describe_http_error(&err))),
+        }
     }
 }
 
@@ -262,25 +322,81 @@ impl StreamResolver for PlayerEndpointResolver {
                 }
             }
             let started = Instant::now();
-            match self.resolve_native(&video_id).await {
-                Ok(info) => {
-                    tracing::debug!(%video_id, itag = ?info.format_id, took_ms = started.elapsed().as_millis() as u64, "resolved through the player endpoint");
-                    // A live playlist is resolved fresh each time: it expires, and the queue must know it is live.
-                    if info.protocol.as_deref() != Some("m3u8") {
-                        self.cache.put(&video_id, &info.uri).await;
+            let native = self.resolve_native(&video_id);
+            tokio::pin!(native);
+            let fallback = self.fallback.resolve(video_id.clone(), auth);
+            tokio::pin!(fallback);
+            let hedge = tokio::time::sleep(FALLBACK_HEDGE);
+            tokio::pin!(hedge);
+
+            let mut native_done = false;
+            let mut fallback_started = false;
+            let mut fallback_done = false;
+            let mut native_error: Option<String> = None;
+            let mut fallback_error: Option<ResolveError> = None;
+
+            loop {
+                tokio::select! {
+                    result = &mut native, if !native_done => {
+                        native_done = true;
+                        match result {
+                            Ok(info) => {
+                                tracing::debug!(%video_id, itag = ?info.format_id, took_ms = started.elapsed().as_millis() as u64, "resolved through the player endpoint");
+                                // A live playlist is resolved fresh each time: it expires, and the queue must know it is live.
+                                if info.protocol.as_deref() != Some("m3u8") {
+                                    self.cache.put(&video_id, &info.uri).await;
+                                }
+                                return Ok(info);
+                            }
+                            Err(reason) => {
+                                tracing::debug!(%video_id, %reason, "player endpoint declined, falling back to yt-dlp");
+                                native_error = Some(reason);
+                                if fallback_done {
+                                    if let Some(err) = fallback_error.take() {
+                                        return Err(err);
+                                    }
+                                    let reason = native_error.take().unwrap_or_else(|| "player endpoint failed".to_owned());
+                                    return Err(ResolveError::Unavailable(reason));
+                                }
+                                fallback_started = true;
+                            }
+                        }
                     }
-                    Ok(info)
-                }
-                Err(reason) => {
-                    tracing::debug!(%video_id, %reason, "player endpoint declined, falling back to yt-dlp");
-                    self.fallback.resolve(video_id, auth).await
+                    _ = &mut hedge, if !fallback_started && !native_done => {
+                        tracing::debug!(%video_id, hedge_ms = FALLBACK_HEDGE.as_millis() as u64, "player endpoint slow, starting yt-dlp alongside");
+                        fallback_started = true;
+                    }
+                    result = &mut fallback, if fallback_started && !fallback_done => {
+                        fallback_done = true;
+                        match result {
+                            Ok(info) => {
+                                tracing::debug!(%video_id, took_ms = started.elapsed().as_millis() as u64, "resolved through yt-dlp fallback");
+                                return Ok(info);
+                            }
+                            Err(err) => {
+                                if native_done {
+                                    let reason = native_error.take().unwrap_or_else(|| "player endpoint failed".to_owned());
+                                    tracing::debug!(%video_id, %reason, %err, "player endpoint and yt-dlp both failed");
+                                    return Err(err);
+                                }
+                                fallback_error = Some(err);
+                            }
+                        }
+                    }
+                    else => {
+                        return Err(ResolveError::Unavailable("stream resolution ended without a result".to_owned()));
+                    }
                 }
             }
         })
     }
 
     fn invalidate(&self, video_id: &VideoId) -> BoxFuture<'_, ()> {
-        self.fallback.invalidate(video_id)
+        let video_id = video_id.clone();
+        Box::pin(async move {
+            self.cache.invalidate(&video_id).await;
+            self.fallback.invalidate(&video_id).await;
+        })
     }
 }
 

@@ -22,8 +22,11 @@ pub mod script;
 pub mod timing;
 pub mod ttml;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 use crate::net::ytmusic::YtMusic;
@@ -52,6 +55,63 @@ struct Inner {
     cache: LyricsCache,
     prefs: Arc<LyricsPrefs>,
     chain: Chain,
+    /// One provider run per track, shared by every view asking at the same time.
+    inflight: Mutex<HashMap<String, Arc<Flight>>>,
+}
+
+struct Flight {
+    /// None while running, Some(result) when settled.
+    result: watch::Sender<Option<Option<LyricsResult>>>,
+    /// Alerts the provider task when nobody is waiting for it anymore.
+    cancel: Arc<Notify>,
+    waiters: Arc<AtomicUsize>,
+}
+
+impl Flight {
+    fn subscribe(&self) -> watch::Receiver<Option<Option<LyricsResult>>> {
+        self.result.subscribe()
+    }
+}
+
+/// Counts one caller waiting on a flight; the last one leaving cancels the provider task.
+struct WaitGuard {
+    flight: Arc<Flight>,
+}
+
+impl WaitGuard {
+    fn new(flight: Arc<Flight>) -> Self {
+        flight.waiters.fetch_add(1, Ordering::Relaxed);
+        Self { flight }
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if self.flight.waiters.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.flight.cancel.notify_one();
+        }
+    }
+}
+
+/// Cleans the in-flight map when the provider task ends, even if it was cancelled.
+struct LeaderGuard {
+    inner: Arc<Inner>,
+    video_id: String,
+    flight: Arc<Flight>,
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = self.inner.inflight.lock().unwrap();
+            if map.get(&self.video_id).is_some_and(|current| Arc::ptr_eq(current, &self.flight)) {
+                map.remove(&self.video_id);
+            }
+        }
+        if self.flight.result.borrow().is_none() {
+            let _ = self.flight.result.send(Some(None));
+        }
+    }
 }
 
 /// The lyrics service. `Send + Sync`, shared by cloning.
@@ -73,7 +133,7 @@ impl Lyrics {
     fn with_source(paths: &Paths, source: Arc<dyn Source>, cooldowns: Arc<Cooldowns>) -> Self {
         let prefs = Arc::new(LyricsPrefs::new(paths));
         let chain = Chain::new(source, prefs.clone(), cooldowns);
-        Self { inner: Arc::new(Inner { cache: LyricsCache::new(paths), own: OwnLyrics::new(paths), offsets: Offsets::new(paths), prefs, chain }) }
+        Self { inner: Arc::new(Inner { cache: LyricsCache::new(paths), own: OwnLyrics::new(paths), offsets: Offsets::new(paths), prefs, chain, inflight: Mutex::new(HashMap::new()) }) }
     }
 
     /// Lyrics the listener wrote.
@@ -111,31 +171,97 @@ impl Lyrics {
     ///
     /// Reads the disk cache first, then runs the provider chain on a miss and caches what it finds. A provider pinned through `set_preferred_source` wins over the ranking.
     pub async fn get_lyrics(&self, track: &TrackQuery) -> Option<LyricsResult> {
+        self.get_lyrics_mode(track, false).await
+    }
+
+    /// The same lyrics as `get_lyrics`, with only the instant local romanization.
+    /// The view paints these at once and calls `enrich_lyrics` afterwards.
+    pub async fn get_lyrics_quick(&self, track: &TrackQuery) -> Option<LyricsResult> {
+        self.get_lyrics_mode(track, true).await
+    }
+
+    async fn get_lyrics_mode(&self, track: &TrackQuery, quick: bool) -> Option<LyricsResult> {
         if track.video_id.is_empty() {
             return None;
         }
-        if let Some(own) = self.own_result(&track.video_id) {
-            return Some(own);
+        // Read what is already saved off the async workers, so disk I/O never stalls a fetch.
+        let this = self.clone();
+        let query = track.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            if let Some(own) = this.own_result(&query.video_id) {
+                return Some(own);
+            }
+            let order = this.inner.prefs.provider_order();
+            this.inner.cache.get_result(&query.video_id, Some(&order), this.inner.chain.accept_rank())
+        })
+        .await
+        .ok()
+        .flatten();
+        if cached.is_some() {
+            return cached;
         }
-        let order = self.inner.prefs.provider_order();
-        if let Some(cached) = self.inner.cache.get_result(&track.video_id, Some(&order), self.inner.chain.accept_rank()) {
-            return Some(cached);
-        }
-        let result = self.inner.chain.run(track).await?;
-        self.inner.cache.add_result(&track.video_id, &result, false);
-        Some(result)
+
+        // A cache miss shared by every view asking for this track. The task belongs to
+        // the flight, not to one caller, so dropping one view does not cancel the other.
+        let flight = {
+            let mut map = self.inner.inflight.lock().unwrap();
+            if let Some(flight) = map.get(&track.video_id).cloned() {
+                flight
+            } else {
+                let (result, _) = watch::channel(None);
+                let flight = Arc::new(Flight { result, cancel: Arc::new(Notify::new()), waiters: Arc::new(AtomicUsize::new(0)) });
+                map.insert(track.video_id.clone(), flight.clone());
+                let inner = self.inner.clone();
+                let task_flight = flight.clone();
+                let video_id = track.video_id.clone();
+                let query = track.clone();
+                tokio::spawn(async move {
+                    let _leader = LeaderGuard { inner: inner.clone(), video_id: video_id.clone(), flight: task_flight.clone() };
+                    let cancel = task_flight.cancel.clone();
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.notified() => None,
+                        result = async {
+                            if quick {
+                                inner.chain.run_fast(&query).await
+                            } else {
+                                inner.chain.run(&query).await
+                            }
+                        } => result,
+                    };
+                    if let Some(result) = outcome.as_ref() {
+                        let cache_inner = inner.clone();
+                        let video = video_id.clone();
+                        let result = result.clone();
+                        let _ = tokio::task::spawn_blocking(move || cache_inner.cache.add_result(&video, &result, false)).await;
+                    }
+                    let _ = task_flight.result.send(Some(outcome));
+                });
+                flight
+            }
+        };
+        let _wait = WaitGuard::new(flight.clone());
+        let mut receiver = flight.subscribe();
+        receiver.wait_for(|slot| slot.is_some()).await.ok().and_then(|slot| slot.clone().flatten())
     }
 
     /// The lyrics already on disk for a track, asking no provider. This is what an offline listener gets.
     ///
     /// Falls back to the richest cached result when none of the queued providers is cached.
     pub async fn cached_lyrics(&self, track: &TrackQuery) -> Option<LyricsResult> {
-        if let Some(own) = self.own_result(&track.video_id) {
-            return Some(own);
-        }
-        let order = self.inner.prefs.provider_order();
-        let queued = self.inner.cache.get_result(&track.video_id, Some(&order), self.inner.chain.accept_rank());
-        queued.or_else(|| self.inner.cache.get_alternatives(&track.video_id).into_iter().map(|(_, result)| result).find(|r| !r.lines.is_empty()))
+        let this = self.clone();
+        let query = track.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(own) = this.own_result(&query.video_id) {
+                return Some(own);
+            }
+            let order = this.inner.prefs.provider_order();
+            let queued = this.inner.cache.get_result(&query.video_id, Some(&order), this.inner.chain.accept_rank());
+            queued.or_else(|| this.inner.cache.get_alternatives(&query.video_id).into_iter().map(|(_, result)| result).find(|r| !r.lines.is_empty()))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// What the picker lists for this video: written lyrics first, then what is cached.
@@ -146,22 +272,31 @@ impl Lyrics {
 
     /// Every provider already cached for this video, richest first. Use `fetch_alternatives` to fill in the ones that are not.
     pub async fn alternatives(&self, video_id: &str) -> Vec<(String, LyricsResult)> {
-        self.inner.cache.get_alternatives(video_id)
+        let this = self.clone();
+        let video_id = video_id.to_owned();
+        tokio::task::spawn_blocking(move || this.inner.cache.get_alternatives(&video_id)).await.unwrap_or_default()
     }
 
     /// The provider the listener pinned for this track.
     pub async fn preferred_source(&self, video_id: &str) -> Option<String> {
-        self.inner.cache.get_preferred(video_id)
+        let this = self.clone();
+        let video_id = video_id.to_owned();
+        tokio::task::spawn_blocking(move || this.inner.cache.get_preferred(&video_id)).await.ok().flatten()
     }
 
     /// Pin `source`, a provider display name, as what `get_lyrics` answers for this track. None clears the pin.
     pub async fn set_preferred_source(&self, video_id: &str, source: Option<&str>) {
-        self.inner.cache.set_preferred(video_id, source);
+        let this = self.clone();
+        let video_id = video_id.to_owned();
+        let source = source.map(str::to_owned);
+        let _ = tokio::task::spawn_blocking(move || this.inner.cache.set_preferred(&video_id, source.as_deref())).await;
     }
 
     /// Forget a hand-picked source for this track, and the match picked with it.
     pub async fn clear_preference(&self, video_id: &str) {
-        self.inner.cache.clear_user_choice(video_id);
+        let this = self.clone();
+        let video_id = video_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || this.inner.cache.clear_user_choice(&video_id)).await;
     }
 
     /// Ask every provider at once and send each answer as it arrives.
@@ -171,7 +306,9 @@ impl Lyrics {
         if track.video_id.is_empty() {
             return;
         }
-        let cached = self.inner.cache.get_alternatives(&track.video_id);
+        let this = self.clone();
+        let video_id = track.video_id.clone();
+        let cached = tokio::task::spawn_blocking(move || this.inner.cache.get_alternatives(&video_id)).await.unwrap_or_default();
         let cached_sources: Vec<String> = cached.iter().map(|(source, _)| source.clone()).collect();
         for (source, result) in cached {
             let _ = results.send(Alternative { source, result: Some(result) }).await;
@@ -191,7 +328,10 @@ impl Lyrics {
                     // The label follows the display name, since some providers carry a more specific one.
                     let renamed = LyricsResult { source: provider.name().to_owned(), ..result };
                     let augmented = inner.chain.augment(renamed, &track).await;
-                    inner.cache.add_result(&track.video_id, &augmented, false);
+                    let cache_inner = inner.clone();
+                    let video = track.video_id.clone();
+                    let to_cache = augmented.clone();
+                    let _ = tokio::task::spawn_blocking(move || cache_inner.cache.add_result(&video, &to_cache, false)).await;
                     found = Some(augmented);
                 }
                 let _ = results.send(Alternative { source: provider.name().to_owned(), result: found }).await;
@@ -227,12 +367,42 @@ impl Lyrics {
         self.inner.chain.augment(result, track).await
     }
 
+    /// Whether a result might get a provider's romanization after the local pass.
+    /// Used to start the enrichment only when there is something to ask for.
+    pub fn could_enrich(&self, result: &LyricsResult) -> bool {
+        !result.lines.is_empty()
+            && matches!(self.inner.prefs.second_line_mode().as_str(), "auto" | "romanization")
+            && !result.any_romanization()
+            && result.lines.iter().take(12).any(|line| line.text.chars().any(crate::lyrics::script::needs_reading))
+    }
+
+    /// Fill in a provider's romanization after the quick result is already on screen,
+    /// and keep the improved copy in the cache for next time.
+    pub async fn enrich_lyrics(&self, track: &TrackQuery, result: LyricsResult) -> LyricsResult {
+        let before = result.clone();
+        let augmented = self.inner.chain.augment(result, track).await;
+        if augmented != before {
+            let cache_inner = self.inner.clone();
+            let video_id = track.video_id.clone();
+            let to_cache = augmented.clone();
+            let _ = tokio::task::spawn_blocking(move || cache_inner.cache.add_result(&video_id, &to_cache, false)).await;
+        }
+        augmented
+    }
+
     /// Take a match the listener picked: give it its second line, store it as that provider's result, and pin the provider so the choice survives the next play. Answers the result to show.
     pub async fn choose_match(&self, track: &TrackQuery, source_name: &str, result: LyricsResult) -> LyricsResult {
         let mut chosen = self.inner.chain.augment(result, track).await;
         chosen.source = source_name.to_owned();
-        self.inner.cache.add_result(&track.video_id, &chosen, true);
-        self.inner.cache.set_preferred(&track.video_id, Some(source_name));
+        let this = self.clone();
+        let video_id = track.video_id.clone();
+        let source = source_name.to_owned();
+        let to_cache = chosen.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            this.inner.cache.add_result(&video_id, &to_cache, true);
+            this.inner.cache.set_preferred(&video_id, Some(source.as_str()));
+        })
+        .await;
         chosen.user_choice = true;
         chosen
     }

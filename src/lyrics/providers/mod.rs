@@ -233,7 +233,8 @@ impl Live {
 impl Source for Live {
     fn fetch<'a>(&'a self, provider: Provider, request: Request<'a>) -> Fetched<'a> {
         Box::pin(async move {
-            match provider {
+            let started = Instant::now();
+            let found = match provider {
                 Provider::AppleMusic => self.apple.fetch(request).await,
                 Provider::BetterLyrics => betterlyrics::fetch(&self.http, request).await,
                 Provider::BiniLyrics => binilyrics::fetch(&self.http, request).await,
@@ -247,7 +248,12 @@ impl Source for Live {
                     let mobile = ytm::MobileClient::new(self.http.clone());
                     ytm::fetch(&web, &mobile, request.video_id).await
                 }
+            };
+            // A provider that stalls and finds nothing should not tax every following track.
+            if found.as_ref().is_none_or(|result| result.lines.is_empty()) && started.elapsed() >= Duration::from_secs(4) {
+                self.cooldowns.trip(provider, Duration::from_secs(60), "slow or timed out");
             }
+            found
         })
     }
 

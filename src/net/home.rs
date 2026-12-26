@@ -50,15 +50,23 @@ impl HomeSection {
     }
 }
 
+/// How long the base feed waits for the localized labels before showing what it has.
+const LABEL_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
+
 /// The feed read through `api`, with what `labels` has to add: a client asking
 /// in the app's language. A failure there leaves the feed in English.
 pub async fn get_localized_home(api: Arc<dyn Browse>, labels: Option<Arc<dyn Browse>>, limit: usize) -> Result<Vec<HomeSection>, NetError> {
     let Some(labels) = labels else { return get_home(api, limit).await };
-    let (sections, local) = tokio::join!(get_home(api, limit), get_home(labels, limit));
-    let mut sections = sections?;
-    match local {
-        Ok(local) => relabel(&mut sections, &local),
-        Err(err) => tracing::warn!(%err, "localized home failed"),
+    let mut label_task = tokio::spawn(get_home(labels, limit));
+    let mut sections = get_home(api, limit).await?;
+    match tokio::time::timeout(LABEL_GRACE, &mut label_task).await {
+        Ok(Ok(Ok(local))) => relabel(&mut sections, &local),
+        Ok(Ok(Err(err))) => tracing::warn!(%err, "localized home failed"),
+        Ok(Err(err)) => tracing::warn!(%err, "localized home task failed"),
+        Err(_) => {
+            label_task.abort();
+            tracing::debug!("localized home labels still pending, showing the base feed");
+        }
     }
     Ok(sections)
 }

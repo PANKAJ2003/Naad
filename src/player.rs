@@ -24,7 +24,13 @@ use crate::queue::{Bounds, Queue, QueueSource, Step};
 use crate::state::{PlayerState, QueueEntry};
 use gtk::glib;
 
-const STREAM_RETRY_MAX: u8 = 2;
+const STREAM_RETRY_MAX: u8 = 3;
+/// Backoff between stream retries. A short network blip should not skip the song.
+const STREAM_RETRY_DELAYS: [Duration; STREAM_RETRY_MAX as usize] = [
+    Duration::from_millis(350),
+    Duration::from_millis(800),
+    Duration::from_millis(1500),
+];
 /// How often a song that failed offline checks for the network, and how long it waits in all.
 const NETWORK_RECHECK: Duration = Duration::from_secs(3);
 const NETWORK_WAIT_MAX: Duration = Duration::from_secs(300);
@@ -99,6 +105,18 @@ fn summarize_error(message: &str) -> String {
     if trimmed.is_empty() { tr!("Could not load this track") } else { trimmed.chars().take(140).collect() }
 }
 
+/// Whether the pipeline error means the signed stream URL itself was refused.
+/// A generic stream error is retried on the same cached URL before resolving again.
+fn stream_url_refused(message: &str, debug: Option<&str>) -> bool {
+    let mut text = message.to_owned();
+    if let Some(debug) = debug {
+        text.push(' ');
+        text.push_str(debug);
+    }
+    let text = text.to_ascii_lowercase();
+    ["403", "410", "forbidden", "gone"].iter().any(|needle| text.contains(needle))
+}
+
 /// A play as the scrobbler sees it: a fresh one, or the same one under better metadata.
 #[derive(Clone, Debug)]
 pub enum PlayEvent {
@@ -136,6 +154,8 @@ pub struct Player {
     armed_next: RefCell<Option<Armed>>,
     inflight: RefCell<Option<AbortHandle>>,
     retries: Cell<u8>,
+    /// Generation of a stream waiting to retry after a backoff.
+    retry_pending: Cell<Option<u64>>,
     /// Spectrum frames keyed by stream time, what _viz_queue held: released
     /// once the sink has reached them, so the bars follow the audible sound.
     viz_queue: RefCell<std::collections::VecDeque<(i64, Vec<f32>)>>,
@@ -196,6 +216,7 @@ impl Player {
             armed_next: RefCell::new(None),
             inflight: RefCell::new(None),
             retries: Cell::new(0),
+            retry_pending: Cell::new(None),
             viz_queue: RefCell::new(std::collections::VecDeque::new()),
             viz_generation: Cell::new(0),
             position_mark: Cell::new(None),
@@ -796,6 +817,7 @@ impl Player {
     pub fn stop(&self) {
         self.abort_inflight();
         self.disarm_gapless();
+        self.retry_pending.set(None);
         self.audio.send(AudioCommand::Stop);
         self.state.set_status(PlaybackStatus::Stopped);
         self.state.set_position(0.0);
@@ -887,6 +909,7 @@ impl Player {
         };
         self.abort_inflight();
         self.disarm_gapless();
+        self.retry_pending.set(None);
         let generation = self.alloc_generation();
         self.current.set(generation);
         self.retries.set(0);
@@ -1280,6 +1303,10 @@ impl Player {
                 {
                     return;
                 }
+                // The error handler keeps the UI in Loading while a retry waits out its backoff.
+                if status == PlaybackStatus::Stopped && self.retry_pending.get() == Some(generation) {
+                    return;
+                }
                 tracing::debug!(generation, ?status, "audio state");
                 if status == PlaybackStatus::Playing
                     && self.state.status() != PlaybackStatus::Playing
@@ -1324,16 +1351,42 @@ impl Player {
                 let track = self.queue.borrow().current_track().cloned();
                 let Some(track) = track else { return };
                 if self.retries.get() < STREAM_RETRY_MAX {
-                    // googlevideo hosts rotate; a fresh resolution usually lands on a healthy one.
-                    self.retries.set(self.retries.get() + 1);
-                    let resolver = self.net.resolver().clone();
-                    let vid = track.video_id.clone();
-                    self.net
-                        .spawn(async move { resolver.invalidate(&vid).await });
-                    let retries = self.retries.get();
-                    self.load_current();
-                    self.retries.set(retries);
+                    // Wait before retrying: a transient connection failure should not skip the song.
+                    // The first retry reuses the cached URL unless the server refused it; only a
+                    // second failure pays for a fresh resolution.
+                    let retry = self.retries.get() + 1;
+                    self.retries.set(retry);
+                    let delay = STREAM_RETRY_DELAYS[(retry - 1) as usize];
+                    let refused = stream_url_refused(&message, debug_info.as_deref());
+                    if refused || retry >= 2 {
+                        tracing::debug!(
+                            generation,
+                            attempt = retry,
+                            delay_ms = delay.as_millis() as u64,
+                            refused,
+                            "stream retry scheduled with a fresh url"
+                        );
+                        let resolver = self.net.resolver().clone();
+                        let vid = track.video_id.clone();
+                        self.net
+                            .spawn(async move { resolver.invalidate(&vid).await });
+                    } else {
+                        tracing::debug!(generation, attempt = retry, delay_ms = delay.as_millis() as u64, "stream retry scheduled, reusing the cached url");
+                    }
+                    self.retry_pending.set(Some(generation));
+                    let weak = self.weak_self();
+                    glib::timeout_add_local_once(delay, move || {
+                        let Some(player) = weak.upgrade() else { return };
+                        if player.current.get() != generation || player.retry_pending.get() != Some(generation) {
+                            return;
+                        }
+                        player.retry_pending.set(None);
+                        player.retries.set(retry);
+                        player.load_current();
+                        player.retries.set(retry);
+                    });
                 } else {
+                    self.retry_pending.set(None);
                     self.track_failed(track, summarize_error(&message));
                 }
             }
@@ -2032,5 +2085,16 @@ mod tests {
         // The twin restarts its own position, which is not a step back in the listen.
         assert_eq!(listened.tick("c", 0.2, true), 1.0);
         assert_eq!(listened.tick("c", 1.2, true), 2.0);
+    }
+
+    #[test]
+    fn a_server_refusal_invalidates_the_stream_url() {
+        assert!(stream_url_refused("Internal data stream error.", Some("Got HTTP response code 403")));
+        assert!(stream_url_refused("Forbidden", None));
+        assert!(stream_url_refused("Gone", Some("410")));
+        assert!(!stream_url_refused(
+            "Internal data stream error.",
+            Some("streaming stopped, reason error (-5)")
+        ));
     }
 }

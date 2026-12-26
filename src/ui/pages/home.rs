@@ -3,6 +3,7 @@
 //! ordering that puts the named rows first.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -75,6 +76,10 @@ pub struct HomePage {
     compact_scopes: RefCell<Vec<gtk::Widget>>,
     /// The items of each rendered shelf, in the order they are drawn.
     shelves: RefCell<Vec<Vec<MediaItem>>>,
+    /// Shelves waiting for their turn, so the first screen starts its covers before offscreen ones.
+    pending_sections: RefCell<VecDeque<home::HomeSection>>,
+    /// Invalidates the idle callbacks of an older populate.
+    populate_gen: Cell<u64>,
 }
 
 impl HomePage {
@@ -105,6 +110,8 @@ impl HomePage {
             scrollers: RefCell::new(Vec::new()),
             dials: RefCell::new(Vec::new()),
             shelves: RefCell::new(Vec::new()),
+            pending_sections: RefCell::new(VecDeque::new()),
+            populate_gen: Cell::new(0),
         });
         let weak = Rc::downgrade(&page);
         glib::idle_add_local_once(move || {
@@ -295,7 +302,9 @@ impl HomePage {
     }
 
     /// Port of _populate_feed: the quick-picks dial first, then the four
-    /// named rows, then the rest in the order they arrived.
+    /// named rows, then the rest in the order they arrived. The first few
+    /// shelves are built now so their covers start first; the rest follow one
+    /// per idle turn.
     fn populate(self: &Rc<Self>, sections: Vec<home::HomeSection>) {
         clear_children(&self.feed_box);
         self.playing.clear();
@@ -304,31 +313,59 @@ impl HomePage {
         self.scrollers.borrow_mut().clear();
         self.dials.borrow_mut().clear();
         self.shelves.borrow_mut().clear();
+        self.pending_sections.borrow_mut().clear();
+        let generation = self.populate_gen.get() + 1;
+        self.populate_gen.set(generation);
 
         let (dial, ordered) = home::arrange(sections);
         if !dial.is_empty() {
             self.shelves.borrow_mut().push(dial.clone());
             self.add_speed_dial(QUICK_PICKS, &crate::i18n::gettext(QUICK_PICKS), None, None, &dial, SPEED_DIAL_ROWS, SPEED_DIAL_ROWS_COMPACT);
         }
-        for section in ordered {
-            self.shelves.borrow_mut().push(section.items.clone());
-            // Hour-long mixes, as tiles like the quick picks so the two rows match.
-            if home::is_long_listens(&section.title) {
-                self.add_speed_dial(&section.title, &section.shown_title(), section.shown_strapline().as_deref(), section.strapline_thumb.as_deref(), &section.items, LONG_LISTENS_ROWS, LONG_LISTENS_ROWS);
-                continue;
-            }
-            let songs = section.items.iter().filter(|i| i.kind == ItemKind::Song).count();
-            let section_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).build();
-            section_box.append(&self.section_header(&section.title, &section.shown_title(), section.shown_strapline().as_deref(), section.strapline_thumb.as_deref()));
-            // A shelf that is mostly songs reads better as a list than as cards.
-            if songs >= 3.max((section.items.len() as f64 * 0.66) as usize) {
-                self.add_song_list(&section_box, &section.shown_title(), &section.items);
-            } else {
-                self.add_card_strip(&section_box, &section.shown_title(), &section.items);
-            }
-            self.feed_box.append(&section_box);
+        let mut queue: VecDeque<home::HomeSection> = ordered.into();
+        for _ in 0..2 {
+            let Some(section) = queue.pop_front() else { break };
+            self.append_section(&section);
+        }
+        if !queue.is_empty() {
+            self.pending_sections.replace(queue);
+            self.schedule_pending(generation);
         }
         self.set_compact(self.ctx.compact.get());
+    }
+
+    fn append_section(self: &Rc<Self>, section: &home::HomeSection) {
+        self.shelves.borrow_mut().push(section.items.clone());
+        // Hour-long mixes, as tiles like the quick picks so the two rows match.
+        if home::is_long_listens(&section.title) {
+            self.add_speed_dial(&section.title, &section.shown_title(), section.shown_strapline().as_deref(), section.strapline_thumb.as_deref(), &section.items, LONG_LISTENS_ROWS, LONG_LISTENS_ROWS);
+            return;
+        }
+        let songs = section.items.iter().filter(|i| i.kind == ItemKind::Song).count();
+        let section_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).build();
+        section_box.append(&self.section_header(&section.title, &section.shown_title(), section.shown_strapline().as_deref(), section.strapline_thumb.as_deref()));
+        // A shelf that is mostly songs reads better as a list than as cards.
+        if songs >= 3.max((section.items.len() as f64 * 0.66) as usize) {
+            self.add_song_list(&section_box, &section.shown_title(), &section.items);
+        } else {
+            self.add_card_strip(&section_box, &section.shown_title(), &section.items);
+        }
+        self.feed_box.append(&section_box);
+    }
+
+    fn schedule_pending(self: &Rc<Self>, generation: u64) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(page) = weak.upgrade() else { return };
+            if page.populate_gen.get() != generation {
+                return;
+            }
+            let next = page.pending_sections.borrow_mut().pop_front();
+            if let Some(section) = next {
+                page.append_section(&section);
+                page.schedule_pending(generation);
+            }
+        });
     }
 
     /// The seed's picture on a "Based on ..." row, the matching icon on the

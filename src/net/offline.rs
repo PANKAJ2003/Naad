@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
@@ -56,9 +57,14 @@ impl Resolve for Gate {
     }
 }
 
+/// Cap on one connect (including TLS). hyper-util splits this across the
+/// addresses in a family and starts the other family after 300 ms, so a single
+/// stalled IPv6 address cannot eat the whole request budget.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// A client builder behind the gate. Every client the app keeps starts here.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().dns_resolver(Arc::new(Gate))
+    reqwest::Client::builder().dns_resolver(Arc::new(Gate)).connect_timeout(CONNECT_TIMEOUT)
 }
 
 #[cfg(test)]

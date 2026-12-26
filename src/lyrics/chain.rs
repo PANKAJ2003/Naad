@@ -3,6 +3,9 @@
 //! The queue comes from `LyricsPrefs`, with disabled providers already out of it. Each provider declares the richest shape it can produce, so one that cannot beat the result in hand is skipped without a network call.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::task::JoinSet;
 
 use super::matching::title_variants;
 use super::model::{LyricLine, LyricsMatch, LyricsResult, RANK_LINE, RANK_PLAIN, rank_of};
@@ -13,6 +16,12 @@ use super::script::{is_non_latin_char, needs_reading};
 
 /// How many opening lines decide which script the lyrics are in.
 const SCRIPT_SAMPLE_LINES: usize = 12;
+/// Hard budget for finding the main lyrics, so one bad provider cannot hold the screen.
+const TRACK_DEADLINE: Duration = Duration::from_secs(8);
+/// A provider that has not answered after this long gets company: the next provider starts too.
+const HEDGE_DELAY: Duration = Duration::from_millis(600);
+/// How long the optional romanization lookup may hold up the first result.
+const ROMANIZATION_BUDGET: Duration = Duration::from_secs(3);
 
 /// The track lyrics are wanted for. An empty string or a zero means unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -88,37 +97,101 @@ impl Chain {
     /// Walk the queue and answer the result it settles on, second line included.
     ///
     /// YouTube Music titles for international tracks often arrive as `Original - Translation` or carry `(feat. X)` and `(Remastered)` suffixes the lyrics databases do not, so a few variants are tried.
+    ///
+    /// The queue stays ordered, but a slow provider only gets a short head start: after that the next one is asked in parallel. The first result good enough to show ends the search, and a hard deadline returns whatever is best so far.
     pub async fn run(&self, track: &TrackQuery) -> Option<LyricsResult> {
-        let variants = title_variants(&track.title);
-        let accept_rank = self.accept_rank();
-        let mut best: Option<LyricsResult> = None;
+        let result = self.find(track).await?;
+        Some(self.augment(result, track).await)
+    }
 
-        'queue: for provider in self.prefs.provider_order().iter().filter_map(|name| Provider::from_name(name)) {
-            // This provider's ceiling is no better than what is already held.
-            if rank_of(best.as_ref()) >= provider.native_rank() || !self.provider_ready(provider) {
-                continue;
-            }
-            let video_only = [String::new()];
-            let titles: &[String] = if provider.takes_video_id_only() { &video_only } else { &variants };
-            for title in titles {
-                let artist = if provider.takes_video_id_only() { "" } else { track.artist.as_str() };
-                let found = self.source.fetch(provider, track.request(title, artist, true)).await;
-                if rank_of(found.as_ref()) > rank_of(best.as_ref()) {
-                    best = found;
+    /// The main result with only the instant, local second line. The view uses this
+    /// for first paint and fills in a provider's reading afterwards without blocking.
+    pub async fn run_fast(&self, track: &TrackQuery) -> Option<LyricsResult> {
+        let result = self.find(track).await?;
+        Some(self.augment_local(result, track))
+    }
+
+    async fn find(&self, track: &TrackQuery) -> Option<LyricsResult> {
+        let variants = Arc::new(title_variants(&track.title));
+        let providers: Vec<Provider> = self.prefs.provider_order().iter().filter_map(|name| Provider::from_name(name)).collect();
+        let accept_rank = self.accept_rank();
+        let deadline = tokio::time::Instant::now() + TRACK_DEADLINE;
+        let mut best: Option<(usize, LyricsResult)> = None;
+        let mut active: JoinSet<(usize, Provider, Option<LyricsResult>)> = JoinSet::new();
+        let mut next = 0usize;
+        let mut last_start = tokio::time::Instant::now();
+
+        loop {
+            if active.is_empty() {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
                 }
-                if rank_of(best.as_ref()) >= accept_rank {
-                    break 'queue;
+                if start_next(&mut active, &mut next, &providers, &best, self, track, &variants, accept_rank) {
+                    last_start = tokio::time::Instant::now();
+                } else {
+                    break;
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                active.abort_all();
+                break;
+            }
+            let wake = if next < providers.len() { (last_start + HEDGE_DELAY).min(deadline) } else { deadline };
+            tokio::select! {
+                biased;
+                joined = active.join_next() => {
+                    match joined {
+                        Some(Ok((order, _provider, found))) => {
+                            if let Some(result) = found.filter(|result| !result.lines.is_empty()) {
+                                let rank = result.rank();
+                                let held_rank = rank_of(best.as_ref().map(|(_, held)| held));
+                                let better = rank > held_rank
+                                    || (rank == held_rank && rank > 0 && best.as_ref().is_none_or(|(held_order, _)| order < *held_order));
+                                if better {
+                                    best = Some((order, result));
+                                }
+                            }
+                            if rank_of(best.as_ref().map(|(_, held)| held)) >= accept_rank {
+                                active.abort_all();
+                                break;
+                            }
+                        }
+                        Some(Err(err)) => tracing::warn!(%err, "a lyrics provider task failed"),
+                        None => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(wake) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        active.abort_all();
+                        break;
+                    }
+                    if start_next(&mut active, &mut next, &providers, &best, self, track, &variants, accept_rank) {
+                        last_start = tokio::time::Instant::now();
+                    }
                 }
             }
         }
-        Some(self.augment(best?, track).await)
+
+        best.map(|(_, result)| result)
     }
 
     /// Give a result its second line.
     ///
     /// Every path that puts lyrics on screen goes through this, not only the chain: switching provider in the picker, or choosing one of a provider's other matches, has to produce the second line the automatic pick would have had.
     pub async fn augment(&self, mut result: LyricsResult, track: &TrackQuery) -> LyricsResult {
-        self.augment_romanization(&mut result, track).await;
+        let needs_remote = self.augment_romanization_local(&mut result);
+        if needs_remote && tokio::time::timeout(ROMANIZATION_BUDGET, self.augment_from_providers(&mut result, track)).await.is_err() {
+            tracing::debug!("romanization lookup timed out");
+        }
+        fill_romanization_gaps(&mut result);
+        result
+    }
+
+    /// The instant part of `augment`: local transliteration only, no network.
+    pub fn augment_local(&self, mut result: LyricsResult, _track: &TrackQuery) -> LyricsResult {
+        self.augment_romanization_local(&mut result);
         fill_romanization_gaps(&mut result);
         result
     }
@@ -126,13 +199,15 @@ impl Chain {
     /// Fill in a romanization when the provider that won the lyrics has none.
     ///
     /// The provider with the best timing is often not the one with the reading: LRCLIB has the synced Senbonzakura and no romaji, NetEase has the romaji. Only runs when the second line is set to show a romanization, and only for non-Latin lyrics.
-    async fn augment_romanization(&self, result: &mut LyricsResult, track: &TrackQuery) {
+    ///
+    /// Returns true when the remaining lines still need a provider's reading.
+    fn augment_romanization_local(&self, result: &mut LyricsResult) -> bool {
         if result.lines.is_empty() || !matches!(self.prefs.second_line_mode().as_str(), "auto" | "romanization") || result.any_romanization() {
-            return;
+            return false;
         }
         let sample: String = result.lines.iter().take(SCRIPT_SAMPLE_LINES).map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
         if !sample.chars().any(is_non_latin_char) {
-            return;
+            return false;
         }
 
         // What can be transliterated here goes first: exact, instant, no network, and it covers every track rather than the ones a provider happened to romanize.
@@ -145,15 +220,11 @@ impl Chain {
         }
         if generated > 0 {
             tracing::debug!(generated, of = result.lines.len(), "romanization generated locally");
-            return;
+            return false;
         }
 
         // What is left needs a reading. Any other script has nothing a provider could answer, so no round trip is spent finding that out.
-        if !sample.chars().any(needs_reading) {
-            return;
-        }
-        self.augment_from_providers(result, track).await;
-        fill_romanization_gaps(result);
+        sample.chars().any(needs_reading)
     }
 
     async fn augment_from_providers(&self, result: &mut LyricsResult, track: &TrackQuery) {
@@ -216,6 +287,60 @@ impl Chain {
         }
         out
     }
+}
+
+/// Start the next queued provider that can still beat what is held.
+fn start_next(
+    active: &mut JoinSet<(usize, Provider, Option<LyricsResult>)>,
+    next: &mut usize,
+    providers: &[Provider],
+    best: &Option<(usize, LyricsResult)>,
+    chain: &Chain,
+    track: &TrackQuery,
+    variants: &Arc<Vec<String>>,
+    accept_rank: u8,
+) -> bool {
+    while *next < providers.len() {
+        let order = *next;
+        *next += 1;
+        let provider = providers[order];
+        if !chain.provider_ready(provider) {
+            continue;
+        }
+        // This provider's ceiling is no better than what is already held.
+        if rank_of(best.as_ref().map(|(_, held)| held)) >= provider.native_rank() {
+            continue;
+        }
+        let source = chain.source.clone();
+        let track = track.clone();
+        let variants = variants.clone();
+        active.spawn(async move {
+            let found = fetch_provider(source, provider, track, variants, accept_rank).await;
+            (order, provider, found)
+        });
+        return true;
+    }
+    false
+}
+
+/// One provider's best answer over the title variants. Runs on its own task so slow providers do not block the queue.
+async fn fetch_provider(source: Arc<dyn Source>, provider: Provider, track: TrackQuery, variants: Arc<Vec<String>>, accept_rank: u8) -> Option<LyricsResult> {
+    if provider.takes_video_id_only() {
+        let request = Request { video_id: &track.video_id, title: "", artist: "", duration: track.duration, strict: true };
+        return source.fetch(provider, request).await;
+    }
+    let mut best: Option<LyricsResult> = None;
+    for title in variants.iter() {
+        let request = Request { video_id: &track.video_id, title, artist: &track.artist, duration: track.duration, strict: true };
+        let found = source.fetch(provider, request).await;
+        if rank_of(found.as_ref()) > rank_of(best.as_ref()) {
+            best = found;
+        }
+        if rank_of(best.as_ref()) >= accept_rank {
+            break;
+        }
+    }
+    best
 }
 
 #[cfg(test)]

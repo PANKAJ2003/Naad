@@ -20,6 +20,8 @@ use crate::model::{HttpAuth, LikeStatus};
 use crate::paths::Paths;
 
 const LOGIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36";
+/// Upper bound for one InnerTube request, so a stalled connection cannot hang a page.
+pub(crate) const INNERTUBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -35,6 +37,8 @@ pub enum NetError {
     InvalidAuth(String),
     #[error("{0}")]
     Message(String),
+    #[error("network request timed out")]
+    Timeout,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -106,6 +110,8 @@ pub struct YtMusic {
     auth_file: PathBuf,
     /// The crate client, rebuilt on login and logout since it is immutable.
     api: RwLock<Arc<YTMusicClient>>,
+    /// Localized display client, reused for the language and session it was built for.
+    localized: RwLock<Option<(String, Arc<YTMusicClient>)>>,
     session: RwLock<Session>,
     auth: watch::Sender<AuthState>,
     /// Ratings seen or set this session, keyed by video id. Mirrors MusicClient._known_likes.
@@ -121,16 +127,18 @@ impl YtMusic {
     pub fn new(paths: &Paths) -> anyhow::Result<Arc<Self>> {
         let http = crate::net::offline::client_builder().timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
         let (auth, _) = watch::channel(AuthState::Anonymous);
-        // A test's own Browse answers its searches.
+        let anonymous = Arc::new(YTMusicClient::builder().build()?);
+        // A test's own Browse answers its searches. Otherwise share the anonymous
+        // client so the startup twin lookup reuses its connection pool.
         if !cfg!(test) {
-            crate::net::twins::set_search_client(Arc::new(YTMusicClient::builder().build()?));
+            crate::net::twins::set_search_client(anonymous.clone());
         }
-        let anonymous = YTMusicClient::builder().build()?;
         let page_id = paths.read_prefs().get(CHANNEL_PREF).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let client = Arc::new(Self {
             http,
             auth_file: paths.auth_file.clone(),
-            api: RwLock::new(Arc::new(anonymous)),
+            api: RwLock::new(anonymous),
+            localized: RwLock::new(None),
             session: RwLock::new(Session::default()),
             auth,
             known_likes: RwLock::new(HashMap::new()),
@@ -155,14 +163,22 @@ impl YtMusic {
     /// A client asking YouTube for the app's language, for text that is shown and never read.
     /// None while the app runs in English. Parsers read English, so `api` serves everything else.
     pub fn localized_api(&self) -> Option<Arc<YTMusicClient>> {
-        let mut builder = YTMusicClient::builder().with_language(crate::i18n::youtube_language()?);
+        let language = crate::i18n::youtube_language()?;
+        if let Some((cached_language, client)) = self.localized.read().unwrap().as_ref()
+            && *cached_language == language
+        {
+            return Some(client.clone());
+        }
+        let mut builder = YTMusicClient::builder().with_language(language.clone());
         if let Some(auth) = self.session.read().unwrap().browser_auth.clone() {
             builder = builder.with_browser_auth(auth);
             if let Some(page_id) = self.channel() {
                 builder = builder.with_user(page_id);
             }
         }
-        builder.build().ok().map(Arc::new)
+        let client = Arc::new(builder.build().ok()?);
+        *self.localized.write().unwrap() = Some((language, client.clone()));
+        Some(client)
     }
 
     pub fn auth_state(&self) -> AuthState {
@@ -246,6 +262,7 @@ impl YtMusic {
             builder = builder.with_user(page_id);
         }
         *self.api.write().unwrap() = Arc::new(builder.build()?);
+        *self.localized.write().unwrap() = None;
         let mut session = self.session.write().unwrap();
         session.headers = headers;
         session.browser_auth = Some(browser_auth);
@@ -312,6 +329,7 @@ impl YtMusic {
         if let Ok(anonymous) = YTMusicClient::builder().build() {
             *self.api.write().unwrap() = Arc::new(anonymous);
         }
+        *self.localized.write().unwrap() = None;
         *self.session.write().unwrap() = Session::default();
         self.known_likes.write().unwrap().clear();
         self.publish(AuthState::Anonymous);
@@ -366,8 +384,13 @@ impl YtMusic {
             LikeStatus::Indifferent => ytmusicapi::LikeStatus::Indifferent,
         };
         crate::net::offline::check()?;
-        self.api().rate_song(video_id, rating).await?;
-        Ok(())
+        match tokio::time::timeout(INNERTUBE_TIMEOUT, self.api().rate_song(video_id, rating)).await {
+            Ok(response) => {
+                response?;
+                Ok(())
+            }
+            Err(_) => Err(NetError::Timeout),
+        }
     }
 
     // -- transport -------------------------------------------------------
@@ -375,7 +398,10 @@ impl YtMusic {
     /// POST to an InnerTube endpoint through the crate, context merged in.
     pub async fn post(&self, endpoint: &str, body: Value) -> Result<Value, NetError> {
         crate::net::offline::check()?;
-        Ok(self.api().send_request(endpoint, body).await?)
+        match tokio::time::timeout(INNERTUBE_TIMEOUT, self.api().send_request(endpoint, body)).await {
+            Ok(response) => Ok(response?),
+            Err(_) => Err(NetError::Timeout),
+        }
     }
 
     /// The signed-in account, or None when the server treats us as anonymous.

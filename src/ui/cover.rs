@@ -20,7 +20,10 @@ const PLACEHOLDER_ICON: &str = "audio-x-generic-symbolic";
 /// How long a cover must stay wanted before it is fetched.
 const LOAD_SETTLE: std::time::Duration = std::time::Duration::from_millis(90);
 /// Cover downloads at once. More only queue behind each other on a phone link.
-static NET_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+static NET_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+/// Upper bound on one image request, and on the whole fallback chain.
+const IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const IMAGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(9);
 const CACHE_LIMIT: usize = 64;
 /// Thumbnail size on phones, and the largest base size the swap applies to.
 const COMPACT_SIZE: i32 = 44;
@@ -170,6 +173,11 @@ thread_local! {
     static TEXTURE_ORDER: RefCell<std::collections::VecDeque<String>> = const { RefCell::new(std::collections::VecDeque::new()) };
 }
 
+type CoverFlight = tokio::sync::watch::Receiver<Option<Option<gdk::Texture>>>;
+
+/// Loads already running, shared by every widget asking for the same picture and size.
+static INFLIGHT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, CoverFlight>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Texture for a URL or local path, from cache, disk, or the network. Must run on the GTK thread.
 /// `target` is the size the image will be drawn at, which decides how big a
 /// copy is asked for. Scaling a 544 px cover down into a 56 px row is done in
@@ -184,19 +192,54 @@ pub async fn load_texture(net: &NetHandle, url: &str, target: Option<u32>) -> Op
     if let Some(texture) = TEXTURES.with(|c| c.borrow().get(&key).cloned()) {
         return Some(texture);
     }
+    let mut receiver = {
+        let mut inflight = INFLIGHT.lock().unwrap();
+        if let Some(receiver) = inflight.get(&key).cloned() {
+            receiver
+        } else {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            inflight.insert(key.clone(), receiver.clone());
+            let net = net.clone();
+            let url = url.to_owned();
+            let task_key = key.clone();
+            // One fetch serves every widget showing this picture. The task lives on the
+            // runtime, so a widget that scrolls away does not leave the others waiting.
+            let task_net = net.clone();
+            let handle = net.spawn(async move {
+                let outcome = fetch_texture(&task_net, &url, target).await;
+                let _ = sender.send(Some(outcome));
+                let mut inflight = INFLIGHT.lock().unwrap();
+                inflight.remove(&task_key);
+            });
+            drop(handle);
+            receiver
+        }
+    };
+    let outcome = receiver.wait_for(|slot| slot.is_some()).await.ok().and_then(|slot| slot.clone()).flatten();
+    if let Some(texture) = outcome {
+        remember(&key, &texture);
+        Some(texture)
+    } else {
+        None
+    }
+}
+
+/// Reads or downloads one cover without touching shared state. Every network attempt is
+/// bounded on its own and the whole chain has a deadline, so one bad URL cannot pin a slot.
+async fn fetch_texture(net: &NetHandle, url: &str, target: Option<u32>) -> Option<gdk::Texture> {
     if let Some(path) = local_path(url) {
         // Read, decode and scale on the runtime like a remote cover. A downloaded
         // playlist is all local files, and doing this inline put every one of
         // them on the GTK thread: 245 samples of pixbuf scaling in one capture.
-        let handle = net.spawn(async move {
-            let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
-            tokio::task::spawn_blocking(move || decode_bounded(bytes, target)).await.map_err(|e| e.to_string())?
-        });
-        return match handle.await {
-            Ok(Ok(texture)) => {
-                remember(&key, &texture);
-                Some(texture)
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!(%err, %url, "local cover read failed");
+                return None;
             }
+        };
+        return match tokio::task::spawn_blocking(move || decode_bounded(bytes, target)).await {
+            Ok(Ok(texture)) => Some(texture),
             Ok(Err(err)) => {
                 tracing::debug!(%err, url, "texture decode failed");
                 None
@@ -204,69 +247,77 @@ pub async fn load_texture(net: &NetHandle, url: &str, target: Option<u32>) -> Op
             Err(_) => None,
         };
     }
+    // The disk copy first. It is what shows offline, and it spares a request online.
+    let disk = disk_path(url, target);
+    if let Some(path) = &disk {
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            if let Ok(Ok(texture)) = tokio::task::spawn_blocking(move || decode_bounded(bytes, target)).await {
+                return Some(texture);
+            }
+            // A file that no longer decodes is refetched.
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
     // The upscaled address first, then the original, then lower ytimg qualities.
     let candidates = fallback_chain(url, target);
     let http = net.client().http().clone();
-    // Fetch and decode on the runtime: GdkTexture is thread-safe, and decoding
-    // a cover on the GTK thread is what Python avoided with its worker pool.
-    let disk = disk_path(url, target);
     let url_owned = url.to_owned();
-    let handle = net.spawn(async move {
-        // The disk copy first. It is what shows offline, and it spares a request online.
-        if let Some(path) = &disk {
-            if let Ok(bytes) = tokio::fs::read(path).await {
-                if let Ok(Ok(texture)) = tokio::task::spawn_blocking(move || decode_bounded(bytes, target)).await {
-                    return Ok(texture);
-                }
-                // A file that no longer decodes is refetched.
-                let _ = tokio::fs::remove_file(path).await;
-            }
+    let deadline = tokio::time::Instant::now() + IMAGE_DEADLINE;
+    let mut last_err: Option<String> = None;
+    for candidate in candidates {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        let _slot = NET_SLOTS.acquire().await;
-        let mut last_err = None;
-        for candidate in candidates {
-            match http.get(&candidate).send().await.and_then(|r| r.error_for_status()) {
-                Ok(response) => match response.bytes().await {
-                    Ok(bytes) => {
-                        let bytes = bytes.to_vec();
-                        let decoded = tokio::task::spawn_blocking(move || decode_for_disk(bytes, target)).await;
-                        return match decoded {
-                            Ok(Ok((texture, for_disk))) => {
-                                if let Some(path) = &disk {
-                                    write_disk(path, &for_disk).await;
-                                }
-                                Ok(texture)
-                            }
-                            Ok(Err(err)) => Err(anyhow::anyhow!("decode failed: {err}")),
-                            Err(err) => Err(anyhow::anyhow!("decode task failed: {err}")),
-                        };
+        let attempt_budget = IMAGE_TIMEOUT.min(remaining);
+        let bytes = {
+            // Hold a download slot only for the bytes in flight, never for decode or disk I/O.
+            let _slot = NET_SLOTS.acquire().await;
+            let fetch = async {
+                let response = http.get(&candidate).timeout(attempt_budget).send().await?.error_for_status()?;
+                response.bytes().await
+            };
+            match tokio::time::timeout(attempt_budget, fetch).await {
+                Ok(Ok(bytes)) => Some(bytes),
+                Ok(Err(err)) => {
+                    last_err = Some(err.to_string());
+                    None
+                }
+                Err(_) => {
+                    last_err = Some("image request timed out".to_owned());
+                    None
+                }
+            }
+        };
+        if let Some(bytes) = bytes {
+            let bytes = bytes.to_vec();
+            match tokio::task::spawn_blocking(move || decode_for_disk(bytes, target)).await {
+                Ok(Ok((texture, for_disk))) => {
+                    if let Some(path) = &disk {
+                        write_disk(path, &for_disk).await;
                     }
-                    Err(err) => last_err = Some(anyhow::Error::from(err)),
-                },
-                Err(err) => last_err = Some(anyhow::Error::from(err)),
-            }
-        }
-        // Offline, a copy kept at another size beats a placeholder.
-        if let Some(path) = disk_path_any_size(&url_owned, Some(target.unwrap_or(0))) {
-            if let Ok(bytes) = tokio::fs::read(&path).await {
-                if let Ok(Ok(texture)) = tokio::task::spawn_blocking(move || decode_bounded(bytes, target)).await {
-                    return Ok(texture);
+                    return Some(texture);
                 }
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, url, "texture decode failed");
+                    return None;
+                }
+                Err(_) => return None,
             }
         }
-        Err(last_err.expect("at least one candidate"))
-    });
-    match handle.await {
-        Ok(Ok(texture)) => {
-            remember(&key, &texture);
-            Some(texture)
-        }
-        Ok(Err(err)) => {
-            tracing::debug!(%err, url, "texture load failed");
-            None
-        }
-        Err(_) => None,
     }
+    // Offline, a copy kept at another size beats a placeholder.
+    if let Some(path) = disk_path_any_size(&url_owned, Some(target.unwrap_or(0))) {
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            if let Ok(Ok(texture)) = tokio::task::spawn_blocking(move || decode_bounded(bytes, target)).await {
+                return Some(texture);
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        tracing::debug!(error = %err, url, "texture load failed");
+    }
+    None
 }
 
 /// A texture drawn as a centered square crop, the crop AsyncPicture made.
